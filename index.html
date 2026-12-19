@@ -802,7 +802,7 @@
 
       <div class="backup-section">
         <h4>🛡️ Automatic backup</h4>
-        <p class="backup-hint">On the Claude-hosted version, every invoice is also stored on the server with a dated copy each day. On this site, use the file backup below.</p>
+        <p class="backup-hint">Every invoice you save is also stored on the server, not just in this browser. A dated copy is kept automatically each day (the latest 30 are kept) and you can restore any of them.</p>
         <div class="backup-row">
           <button class="btn btn-gold btn-sm" id="snapNowBtn">Back up now</button>
         </div>
@@ -823,23 +823,28 @@
 
       <div class="backup-section">
         <h4>☁️ Cloud backup (Firebase)</h4>
-        <p class="backup-hint">Sync your invoices to your own free Firebase Realtime Database so you can restore them on any device. <b>Only works when this page is hosted on your own website</b>, since Claude's hosting blocks outside connections.
+        <p class="backup-hint">Once set up, every invoice you save is copied to your own free Firebase database automatically, a dated copy is kept each day (last 30), and a new device picks everything up on first open.
           <a class="fb-link" href="https://console.firebase.google.com/" target="_blank" rel="noopener">Create a free Firebase project →</a>
         </p>
         <div class="field" style="margin-bottom:10px;">
-          <label>Firebase Realtime Database URL</label>
-          <input type="text" id="firebaseUrlInput" placeholder="https://your-project-default-rtdb.firebaseio.com">
+          <label>Firebase database URL <span style="font-weight:400; color:var(--ink-faint);">(end it with your private folder key)</span></label>
+          <input type="text" id="firebaseUrlInput" placeholder="https://your-project-default-rtdb.firebaseio.com/inv-your-long-random-key">
         </div>
         <div class="field" style="margin-bottom:12px;">
           <label>Auth secret <span style="font-weight:400; color:var(--ink-faint);">(optional, if your DB rules require it)</span></label>
           <input type="text" id="firebaseSecretInput" placeholder="Database secret or auth token">
         </div>
         <div class="backup-row">
-          <button class="btn btn-gold btn-sm" id="cloudBackupBtn">Backup to Cloud</button>
+          <button class="btn btn-gold btn-sm" id="cloudBackupBtn">Save &amp; Sync Now</button>
           <button class="btn btn-ghost btn-sm" id="cloudRestoreBtn">Restore from Cloud</button>
         </div>
         <div id="cloudStatus" class="backup-status"></div>
-        <p class="backup-hint" style="margin-top:10px;">In the Firebase console, open <b>Realtime Database → Rules</b> and allow read/write (temporarily, or scoped to an auth secret) so this page can sync. Your data is stored only in the database you create — Anthropic has no access to it.</p>
+        <div id="fbSnapList" class="snap-list"></div>
+        <p class="backup-hint" style="margin-top:10px;"><b>Setup:</b> in Firebase create a <b>Realtime Database</b>, then open <b>Rules</b> and paste the rules below, replacing <code>inv-your-long-random-key</code> with a long random word you make up (20+ letters and digits). Put the same key at the end of the URL above. Only people who know that key can reach your invoices, so don't share it. Your data stays in your own database.</p>
+        <pre style="font-size:11.5px; background:var(--paper-warm); padding:10px; border-radius:10px; overflow:auto; margin:0;">{ "rules": {
+  ".read": false, ".write": false,
+  "inv-your-long-random-key": { ".read": true, ".write": true }
+} }</pre>
       </div>
 
     </div>
@@ -1003,6 +1008,7 @@
       showToast('Could not save catalog changes.', 'error');
     }
     queueSync();
+    fbSchedule();
   }
 
   const fmt = (n) => "LKR " + (Number(n)||0).toLocaleString('en-LK', { minimumFractionDigits:2, maximumFractionDigits:2 });
@@ -1059,6 +1065,7 @@
       showToast('Could not save. Your changes may not persist.', 'error');
     }
     queueSync();
+    fbSchedule();
   }
 
   /* ---------------- Cloud sync + dated snapshots (server-side database) ---------------- */
@@ -1119,9 +1126,7 @@
     const el = $('syncStatus'); if(!el) return;
     const btn = $('snapNowBtn');
     if(!DB){
-      el.textContent = 'Automatic server backup is not available on this site. Your invoices are saved in this browser only, so download a backup file regularly (see below).';
-      el.className = 'backup-status error';
-      if(btn) btn.disabled = true;
+      const sec = el.closest('.backup-section'); if(sec) sec.style.display = 'none';
       return;
     }
     if(btn) btn.disabled = false;
@@ -1585,6 +1590,9 @@
     $('backupModal').classList.add('open');
     updateSyncStatus();
     renderSnapshots();
+    fbCfg = cfg.url ? cfg : fbCfg;
+    renderFbSnaps();
+    fbStatus();
   });
   $('closeBackupBtn').addEventListener('click', ()=> $('backupModal').classList.remove('open'));
   $('closeBackupX').addEventListener('click', ()=> $('backupModal').classList.remove('open'));
@@ -1626,52 +1634,140 @@
     reader.readAsText(file);
   });
 
-  // Cloud backup (Firebase Realtime Database REST API)
-  function cloudUrl(){
-    let base = ($('firebaseUrlInput').value || '').trim().replace(/\/$/, '');
-    const secret = ($('firebaseSecretInput').value || '').trim();
+  // Cloud backup (Firebase Realtime Database REST API): auto-sync, daily snapshots, restore
+  let fbCfg = { url:'', secret:'' };
+  let fbTimer = null, fbBusy = false, fbPending = false, fbLast = null, fbErr = '';
+  const FB_KEEP = 30;
+  const fbBase = (cfg) => {
+    let base = ((cfg && cfg.url) || '').trim().replace(/\/+$/, '');
     if(!base) return null;
     if(!/^https?:\/\//i.test(base)) base = 'https://' + base;
-    let url = base + '/invoices.json';
-    if(secret) url += '?auth=' + encodeURIComponent(secret);
-    return url;
+    return base;
+  };
+  function fbUrl(path, cfg, extra){
+    const base = fbBase(cfg); if(!base) return null;
+    const q = [];
+    if(cfg.secret) q.push('auth=' + encodeURIComponent(cfg.secret));
+    if(extra) q.push(extra);
+    return base + '/' + path + '.json' + (q.length ? '?' + q.join('&') : '');
+  }
+  async function fbReq(path, method, body, cfg, extra){
+    const opt = { method: method || 'GET' };
+    if(body !== undefined){ opt.headers = { 'Content-Type':'application/json' }; opt.body = JSON.stringify(body); }
+    const res = await fetch(fbUrl(path, cfg, extra), opt);
+    if(!res.ok) throw new Error(res.status === 401 || res.status === 403 ? 'access denied (check your database rules and the key in the URL)' : 'HTTP ' + res.status);
+    return method === 'DELETE' ? null : res.json();
+  }
+  const fbList = (v) => !v ? [] : (Array.isArray(v) ? v.filter(Boolean) : Object.values(v).filter(Boolean));
+  async function getKV(k){ try{ const r = await window.storage.get(k, false); return r && r.value ? JSON.parse(r.value) : null; }catch(e){ return null; } }
+  async function setKV(k, v){ try{ await window.storage.set(k, JSON.stringify(v), false); }catch(e){} }
+  function cfgFromInputs(){ return { url: $('firebaseUrlInput').value.trim(), secret: $('firebaseSecretInput').value.trim() }; }
+
+  function fbSchedule(){
+    if(!fbBase(fbCfg)) return;
+    clearTimeout(fbTimer);
+    fbTimer = setTimeout(()=> fbSync(false), 2500);
+  }
+  function fbStatus(){
+    if(!fbBase(fbCfg)){ setCloudStatus(''); return; }
+    if(fbErr) setCloudStatus('Last sync failed: ' + fbErr + '. Your invoices are still saved in this browser.', 'error');
+    else if(fbLast) setCloudStatus('● Synced ' + invoices.length + ' invoice(s) at ' + pad2(fbLast.getHours()) + ':' + pad2(fbLast.getMinutes()) + '.', 'success');
+  }
+  async function fbSync(manual){
+    const cfg = fbCfg;
+    if(!fbBase(cfg)) return;
+    if(fbBusy){ fbPending = true; return; }
+    fbBusy = true;
+    try{
+      // 1. pick up invoices another device added (never seen on this device before)
+      const cloud = fbList(await fbReq('invoices', 'GET', undefined, cfg));
+      const known = new Set((await getKV('fbKnown')) || []);
+      const localIds = new Set(invoices.map(i=> i.id));
+      const foreign = cloud.filter(c=> c.id && !localIds.has(c.id) && !known.has(c.id));
+      if(foreign.length){
+        foreign.forEach(f=> invoices.push(f));
+        invoices.sort((a,b)=> (b.createdAt||0) - (a.createdAt||0));
+        try{ await window.storage.set('invoices', JSON.stringify(invoices), false); }catch(e){}
+        renderStats(); renderInvoiceList();
+        showToast(foreign.length + ' invoice(s) from another device were added.', 'success');
+      }
+      // 2. push this device's copy (never push an empty list, so cloud can't be wiped by mistake)
+      if(invoices.length){
+        await fbReq('invoices', 'PUT', invoices, cfg);
+        await fbReq('catalog', 'PUT', CATALOG, cfg);
+        await setKV('fbKnown', invoices.map(i=> i.id));
+        await fbDailySnapshot(cfg);
+      }
+      fbLast = new Date(); fbErr = '';
+      if(manual) showToast('Cloud backup complete.', 'success');
+    }catch(e){
+      fbErr = e.message || 'unknown error';
+      if(manual) showToast('Cloud backup failed.', 'error');
+    }
+    fbBusy = false;
+    fbStatus();
+    renderFbSnaps();
+    if(fbPending){ fbPending = false; fbSchedule(); }
+  }
+  async function fbDailySnapshot(cfg){
+    const day = dayKey();
+    if((await getKV('fbSnapDay')) === day) return;
+    await fbReq('snapshots/' + day, 'PUT', { savedAt: Date.now(), count: invoices.length, invoices: invoices, catalog: CATALOG }, cfg);
+    await setKV('fbSnapDay', day);
+    const keys = Object.keys((await fbReq('snapshots', 'GET', undefined, cfg, 'shallow=true')) || {}).sort();
+    for(const k of keys.slice(0, Math.max(0, keys.length - FB_KEEP))) await fbReq('snapshots/' + k, 'DELETE', undefined, cfg);
+  }
+  async function renderFbSnaps(){
+    const box = $('fbSnapList'); if(!box) return;
+    box.textContent = '';
+    if(!fbBase(fbCfg)) return;
+    let keys;
+    try{ keys = Object.keys((await fbReq('snapshots', 'GET', undefined, fbCfg, 'shallow=true')) || {}).sort().reverse(); }catch(e){ return; }
+    keys.forEach(k=>{
+      const row = document.createElement('div'); row.className = 'snap-row';
+      const meta = document.createElement('div'); meta.className = 'snap-meta'; meta.textContent = 'Daily copy · ' + k;
+      const rb = document.createElement('button'); rb.className = 'btn btn-ghost btn-sm'; rb.textContent = 'Restore';
+      rb.addEventListener('click', async ()=>{
+        try{
+          const snap = await fbReq('snapshots/' + k, 'GET', undefined, fbCfg);
+          const list = fbList(snap && snap.invoices);
+          if(!list.length){ showToast('That copy is empty.', 'error'); return; }
+          askConfirm('Restore the copy from ' + k + '?', 'This replaces all ' + invoices.length + ' current invoice(s) with the ' + list.length + ' invoice(s) from that day.', async ()=>{
+            await restoreWithSafety({ invoices: list, catalog: fbList(snap.catalog) });
+            showToast('Restored the copy from ' + k + '.', 'success');
+          });
+        }catch(e){ showToast('Could not load that copy.', 'error'); }
+      });
+      row.appendChild(meta); row.appendChild(rb); box.appendChild(row);
+    });
   }
 
   $('cloudBackupBtn').addEventListener('click', async ()=>{
-    const url = cloudUrl();
-    if(!url){ setCloudStatus('Enter your Firebase Realtime Database URL first.', 'error'); return; }
-    await saveFirebaseConfig({ url: $('firebaseUrlInput').value.trim(), secret: $('firebaseSecretInput').value.trim() });
-    setCloudStatus('Uploading…');
-    try{
-      const res = await fetch(url, { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(invoices) });
-      if(!res.ok) throw new Error('HTTP ' + res.status);
-      setCloudStatus('Backed up ' + invoices.length + ' invoice(s) to the cloud just now.', 'success');
-      showToast('Cloud backup complete.', 'success');
-    }catch(err){
-      setCloudStatus('Backup failed: ' + err.message + '. Check the URL and database rules.', 'error');
-    }
+    const cfg = cfgFromInputs();
+    if(!fbBase(cfg)){ setCloudStatus('Enter your Firebase database URL first.', 'error'); return; }
+    await saveFirebaseConfig(cfg);
+    fbCfg = cfg;
+    setCloudStatus('Syncing…');
+    await fbSync(true);
   });
 
   $('cloudRestoreBtn').addEventListener('click', async ()=>{
-    const url = cloudUrl();
-    if(!url){ setCloudStatus('Enter your Firebase Realtime Database URL first.', 'error'); return; }
-    await saveFirebaseConfig({ url: $('firebaseUrlInput').value.trim(), secret: $('firebaseSecretInput').value.trim() });
+    const cfg = cfgFromInputs();
+    if(!fbBase(cfg)){ setCloudStatus('Enter your Firebase database URL first.', 'error'); return; }
+    await saveFirebaseConfig(cfg);
+    fbCfg = cfg;
     setCloudStatus('Fetching…');
     try{
-      const res = await fetch(url);
-      if(!res.ok) throw new Error('HTTP ' + res.status);
-      const data = await res.json();
-      if(!Array.isArray(data)){ setCloudStatus('No valid backup was found at that database URL.', 'error'); return; }
+      const list = fbList(await fbReq('invoices', 'GET', undefined, cfg));
+      if(!list.length){ setCloudStatus('No backup was found at that database URL.', 'error'); return; }
+      const cat = fbList(await fbReq('catalog', 'GET', undefined, cfg));
       setCloudStatus('');
-      askConfirm('Restore from cloud?', 'This will replace all '+invoices.length+' current invoice(s) with '+data.length+' invoice(s) from the cloud. This cannot be undone.', async ()=>{
-        invoices = data;
-        await saveInvoices();
-        renderStats();
-        renderInvoiceList();
+      askConfirm('Restore from cloud?', 'This will replace all '+invoices.length+' current invoice(s) with '+list.length+' invoice(s) from the cloud.', async ()=>{
+        await restoreWithSafety({ invoices: list, catalog: cat });
         showToast('Invoices restored from cloud.', 'success');
       });
     }catch(err){
-      setCloudStatus('Restore failed: ' + err.message + '. Check the URL and database rules.', 'error');
+      setCloudStatus('Restore failed: ' + err.message, 'error');
     }
   });
 
@@ -2184,6 +2280,8 @@
     applyResponsiveVisibility();
     setTab('create');
     dailySnapshot().catch(()=>{});
+    fbCfg = await loadFirebaseConfig();
+    if(fbBase(fbCfg)) fbSync(false);
   }
   init();
 })();
