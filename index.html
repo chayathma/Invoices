@@ -823,7 +823,7 @@
 
       <div class="backup-section">
         <h4>☁️ Cloud backup (Firebase)</h4>
-        <p class="backup-hint">Once set up, every device stays in sync automatically: invoices you add, edit or delete show up on your other devices within about 20 seconds. A dated copy is also kept each day (last 30). To connect another device, press <b>Copy Setup Link</b> and open that link there once.
+        <p class="backup-hint">Once set up, every device stays in sync live: invoices you add, edit or delete show up on your other devices within a second or two while the app is open. A dated copy is also kept each day (last 30). To connect another device, press <b>Copy Setup Link</b> and open that link there once.
           <a class="fb-link" href="https://console.firebase.google.com/" target="_blank" rel="noopener">Create a free Firebase project →</a>
         </p>
         <div class="field" style="margin-bottom:10px;">
@@ -1681,7 +1681,7 @@
   function fbSchedule(){
     if(!fbBase(fbCfg)) return;
     clearTimeout(fbTimer);
-    fbTimer = setTimeout(()=> fbSync(false), 2500);
+    fbTimer = setTimeout(()=> fbSync(false), 800);
   }
   function fbStatus(){
     if(!fbBase(fbCfg)){ setCloudStatus(''); return; }
@@ -1785,11 +1785,32 @@
     renderFbSnaps();
     if(fbPending){ fbPending = false; fbSchedule(); }
   }
+  // Live updates: Firebase streams changes to this page the moment another device saves
+  let fbStream = null, fbStreamUrl = '', fbStreamTimer = null;
+  function fbStartStream(){
+    const url = fbUrl('meta/lastChange', fbCfg);
+    if(url === fbStreamUrl && fbStream) return;
+    if(fbStream){ try{ fbStream.close(); }catch(e){} fbStream = null; }
+    fbStreamUrl = url || '';
+    if(!url || typeof EventSource === 'undefined') return;
+    try{
+      fbStream = new EventSource(url);
+      fbStream.addEventListener('put', (e)=>{
+        let v = 0;
+        try{ v = (JSON.parse(e.data) || {}).data || 0; }catch(err){ return; }
+        if(v === fbLastSeen) return;
+        clearTimeout(fbStreamTimer);
+        fbStreamTimer = setTimeout(()=> fbSync(false), 300);
+      });
+      fbStream.addEventListener('auth_revoked', ()=>{ try{ fbStream.close(); }catch(e){} fbStream = null; fbStreamUrl = ''; });
+      fbStream.addEventListener('cancel', ()=>{ try{ fbStream.close(); }catch(e){} fbStream = null; fbStreamUrl = ''; });
+    }catch(e){ fbStream = null; }
+  }
   function fbStartPolling(){
     setInterval(async ()=>{
       if(document.hidden || !fbBase(fbCfg) || fbBusy) return;
       try{ const m = (await fbReq('meta/lastChange', 'GET', undefined, fbCfg)) || 0; if(m !== fbLastSeen) fbSync(false); }catch(e){}
-    }, 20000);
+    }, 60000);
     setInterval(()=>{ if(!document.hidden) fbSync(false); }, 300000);
     document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) fbSync(false); });
   }
@@ -1845,6 +1866,7 @@
     await saveFirebaseConfig(cfg);
     fbCfg = cfg;
     setCloudStatus('Syncing…');
+    fbStartStream();
     await fbSync(true);
   });
 
@@ -2391,6 +2413,7 @@
     await importSetupLink();
     fbCfg = await loadFirebaseConfig();
     if(fbBase(fbCfg)) fbSync(false);
+    fbStartStream();
     fbStartPolling();
   }
   init();
