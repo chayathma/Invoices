@@ -1678,6 +1678,15 @@
   async function setKV(k, v){ try{ await window.storage.set(k, JSON.stringify(v), false); }catch(e){} }
   function cfgFromInputs(){ return { url: $('firebaseUrlInput').value.trim(), secret: $('firebaseSecretInput').value.trim() }; }
 
+  // remember deletions explicitly so they reach the cloud and the other devices (even when the list becomes empty)
+  async function markDeleted(ids){
+    try{
+      const m = (await getKV('fbDeleted')) || {};
+      const now = Date.now();
+      ids.forEach(id=>{ m[id] = now; });
+      await setKV('fbDeleted', m);
+    }catch(e){}
+  }
   function fbSchedule(){
     if(!fbBase(fbCfg)) return;
     clearTimeout(fbTimer);
@@ -2259,6 +2268,7 @@
       const id = del.getAttribute('data-del');
       const inv = invoices.find(i=> i.id === id);
       askConfirm('Delete this invoice?', 'This will permanently remove the invoice for ' + (inv? inv.brideName+' & '+inv.groomName : 'this couple') + '. This cannot be undone.', async ()=>{
+        await markDeleted([id]);
         invoices = invoices.filter(i=> i.id !== id);
         await saveInvoices();
         renderStats();
@@ -2280,6 +2290,7 @@
   $('clearAllBtn').addEventListener('click', ()=>{
     if(invoices.length === 0){ showToast('There is nothing to clear.', 'error'); return; }
     askConfirm('Clear all invoices?', 'This will permanently delete all '+invoices.length+' invoices. This cannot be undone.', async ()=>{
+      await markDeleted(invoices.map(i=> i.id));
       invoices = [];
       await saveInvoices();
       renderStats();
