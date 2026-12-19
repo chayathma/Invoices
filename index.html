@@ -823,7 +823,7 @@
 
       <div class="backup-section">
         <h4>☁️ Cloud backup (Firebase)</h4>
-        <p class="backup-hint">Once set up, every invoice you save is copied to your own free Firebase database automatically, a dated copy is kept each day (last 30), and a new device picks everything up on first open.
+        <p class="backup-hint">Once set up, every device stays in sync automatically: invoices you add, edit or delete show up on your other devices within about 20 seconds. A dated copy is also kept each day (last 30). To connect another device, press <b>Copy Setup Link</b> and open that link there once.
           <a class="fb-link" href="https://console.firebase.google.com/" target="_blank" rel="noopener">Create a free Firebase project →</a>
         </p>
         <div class="field" style="margin-bottom:10px;">
@@ -837,6 +837,7 @@
         <div class="backup-row">
           <button class="btn btn-gold btn-sm" id="cloudBackupBtn">Save &amp; Sync Now</button>
           <button class="btn btn-ghost btn-sm" id="cloudRestoreBtn">Restore from Cloud</button>
+          <button class="btn btn-ghost btn-sm" id="copyLinkBtn">Copy Setup Link</button>
         </div>
         <div id="cloudStatus" class="backup-status"></div>
         <div id="fbSnapList" class="snap-list"></div>
@@ -1058,7 +1059,21 @@
     }
     updateSyncStatus();
   }
+  const contentSig = {};
+  const sigOf = (inv) => { const c = Object.assign({}, inv); delete c.updatedAt; return JSON.stringify(c); };
+  function indexInvoices(){
+    invoices.forEach(i=>{
+      if(!i.id) i.id = uid();
+      if(i.updatedAt === undefined) i.updatedAt = i.createdAt || 0;
+      contentSig[i.id] = sigOf(i);
+    });
+  }
   async function saveInvoices(){
+    invoices.forEach(i=>{
+      if(!i.id) i.id = uid();
+      const sg = sigOf(i);
+      if(contentSig[i.id] !== sg){ i.updatedAt = Date.now(); contentSig[i.id] = sg; }
+    });
     try{
       await window.storage.set('invoices', JSON.stringify(invoices), false);
     }catch(e){
@@ -1224,7 +1239,7 @@
   async function applyRestore(data){
     const list = Array.isArray(data) ? data : data.invoices;
     invoices = list;
-    invoices.forEach(i=>{ if(!i.id) i.id = uid(); });
+    invoices.forEach(i=>{ if(!i.id) i.id = uid(); i.updatedAt = Date.now(); contentSig[i.id] = sigOf(i); });
     if(!Array.isArray(data) && Array.isArray(data.catalog) && data.catalog.length){ CATALOG = data.catalog; await saveCatalog(); }
     await saveInvoices();
     renderStats();
@@ -1673,46 +1688,126 @@
     if(fbErr) setCloudStatus('Last sync failed: ' + fbErr + '. Your invoices are still saved in this browser.', 'error');
     else if(fbLast) setCloudStatus('● Synced ' + invoices.length + ' invoice(s) at ' + pad2(fbLast.getHours()) + ':' + pad2(fbLast.getMinutes()) + '.', 'success');
   }
+  let fbLastSeen = 0;
   async function fbSync(manual){
     const cfg = fbCfg;
     if(!fbBase(cfg)) return;
     if(fbBusy){ fbPending = true; return; }
     fbBusy = true;
     try{
-      // 1. pick up invoices another device added (never seen on this device before)
-      const cloud = fbList(await fbReq('invoices', 'GET', undefined, cfg));
+      const got = await Promise.all([
+        fbReq('items', 'GET', undefined, cfg), fbReq('deleted', 'GET', undefined, cfg),
+        fbReq('catalogDoc', 'GET', undefined, cfg), fbReq('meta/lastChange', 'GET', undefined, cfg)
+      ]);
+      const items = got[0] || {}, dels = got[1] || {}, catDoc = got[2], metaTs = got[3] || 0;
+      const now = Date.now();
+      // one-time import of the older single-array backup format
+      if(!Object.keys(items).length && !(await getKV('fbMigrated'))){
+        fbList(await fbReq('invoices', 'GET', undefined, cfg)).forEach(l=>{
+          if(l.id) items[l.id] = Object.assign({}, l, { updatedAt: l.updatedAt || l.createdAt || 0 });
+        });
+        await setKV('fbMigrated', true);
+      }
       const known = new Set((await getKV('fbKnown')) || []);
-      const localIds = new Set(invoices.map(i=> i.id));
-      const foreign = cloud.filter(c=> c.id && !localIds.has(c.id) && !known.has(c.id));
-      if(foreign.length){
-        foreign.forEach(f=> invoices.push(f));
-        invoices.sort((a,b)=> (b.createdAt||0) - (a.createdAt||0));
+      const myDel = (await getKV('fbDeleted')) || {};
+      const localMap = {};
+      invoices.forEach(i=>{ localMap[i.id] = i; });
+      // invoices this device synced before but no longer has were deleted here
+      if(invoices.length){
+        known.forEach(id=>{ if(!localMap[id] && myDel[id] === undefined && dels[id] === undefined) myDel[id] = now; });
+      }
+      const allDel = Object.assign({}, dels);
+      Object.keys(myDel).forEach(id=>{ allDel[id] = Math.max(dels[id] || 0, myDel[id]); });
+
+      const merged = [], itemPatch = {}, delPatch = {};
+      new Set(Object.keys(items).concat(Object.keys(localMap))).forEach(id=>{
+        const l = localMap[id], c = items[id];
+        const best = (l && c) ? ((c.updatedAt || 0) > (l.updatedAt || 0) ? c : l) : (l || c);
+        const ts = allDel[id];
+        if(ts !== undefined && ts >= (best.updatedAt || 0)){
+          if(c) itemPatch[id] = null;
+          if(dels[id] === undefined || dels[id] < ts) delPatch[id] = ts;
+          return;
+        }
+        if(ts !== undefined){ delPatch[id] = null; delete allDel[id]; delete myDel[id]; }
+        merged.push(best);
+        if(!c || (c.updatedAt || 0) < (best.updatedAt || 0)) itemPatch[id] = best;
+      });
+      merged.sort((x,y)=> (y.createdAt||0) - (x.createdAt||0));
+
+      // bring changes from other devices into this one
+      const changed = merged.length !== invoices.length || merged.some(m=> !localMap[m.id] || (localMap[m.id].updatedAt || 0) !== (m.updatedAt || 0));
+      if(changed){
+        const before = invoices.length;
+        invoices = merged;
+        indexInvoices();
         try{ await window.storage.set('invoices', JSON.stringify(invoices), false); }catch(e){}
         renderStats(); renderInvoiceList();
-        showToast(foreign.length + ' invoice(s) from another device were added.', 'success');
+        if(!manual && (merged.length !== before || merged.some(m=> localMap[m.id] !== m))) showToast('Updated from your other device.', 'success');
       }
-      // 2. push this device's copy (never push an empty list, so cloud can't be wiped by mistake)
-      if(invoices.length){
-        await fbReq('invoices', 'PUT', invoices, cfg);
-        await fbReq('catalog', 'PUT', CATALOG, cfg);
-        await setKV('fbKnown', invoices.map(i=> i.id));
-        await fbDailySnapshot(cfg);
+
+      // catalog: newest change wins
+      let catPushed = false;
+      const lcSig = JSON.stringify(CATALOG), prevSig = await getKV('fbCatSig');
+      let localTs = (prevSig !== null && prevSig !== lcSig) ? now : ((await getKV('fbCatTs')) || 0);
+      if(prevSig === null && !catDoc) localTs = now;
+      const cTs = (catDoc && catDoc.updatedAt) || 0;
+      if(catDoc && catDoc.json && cTs > localTs){
+        try{
+          CATALOG = JSON.parse(catDoc.json);
+          await window.storage.set('serviceCatalog', catDoc.json, false);
+          await setKV('fbCatTs', cTs); await setKV('fbCatSig', catDoc.json);
+        }catch(e){}
+      }else if(!catDoc || localTs > cTs){
+        await fbReq('catalogDoc', 'PUT', { updatedAt: localTs, json: lcSig }, cfg);
+        await setKV('fbCatTs', localTs); await setKV('fbCatSig', lcSig);
+        catPushed = true;
       }
+
+      // send this device's changes
+      if(Object.keys(itemPatch).length) await fbReq('items', 'PATCH', itemPatch, cfg);
+      if(Object.keys(delPatch).length) await fbReq('deleted', 'PATCH', delPatch, cfg);
+      if(Object.keys(itemPatch).length || Object.keys(delPatch).length || catPushed){
+        await fbReq('meta/lastChange', 'PUT', now, cfg);
+        fbLastSeen = now;
+      }else{ fbLastSeen = metaTs; }
+      await setKV('fbKnown', invoices.map(i=> i.id));
+      await setKV('fbDeleted', myDel);
+      if(invoices.length) await fbDailySnapshot(cfg);
       fbLast = new Date(); fbErr = '';
-      if(manual) showToast('Cloud backup complete.', 'success');
+      if(manual) showToast('Cloud sync complete.', 'success');
     }catch(e){
       fbErr = e.message || 'unknown error';
-      if(manual) showToast('Cloud backup failed.', 'error');
+      if(manual) showToast('Cloud sync failed.', 'error');
     }
     fbBusy = false;
     fbStatus();
     renderFbSnaps();
     if(fbPending){ fbPending = false; fbSchedule(); }
   }
+  function fbStartPolling(){
+    setInterval(async ()=>{
+      if(document.hidden || !fbBase(fbCfg) || fbBusy) return;
+      try{ const m = (await fbReq('meta/lastChange', 'GET', undefined, fbCfg)) || 0; if(m !== fbLastSeen) fbSync(false); }catch(e){}
+    }, 20000);
+    setInterval(()=>{ if(!document.hidden) fbSync(false); }, 300000);
+    document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) fbSync(false); });
+  }
+  async function importSetupLink(){
+    const h = location.hash || '';
+    if(h.indexOf('#fb=') !== 0) return;
+    try{
+      const cfg = JSON.parse(atob(decodeURIComponent(h.slice(4))));
+      if(!cfg || !cfg.url) throw new Error('bad');
+      await saveFirebaseConfig({ url: String(cfg.url), secret: String(cfg.secret || '') });
+      showToast('Cloud sync is now connected on this device.', 'success');
+    }catch(e){ showToast('That setup link is not valid.', 'error'); }
+    try{ history.replaceState(null, '', location.pathname + location.search); }catch(e){}
+  }
   async function fbDailySnapshot(cfg){
     const day = dayKey();
     if((await getKV('fbSnapDay')) === day) return;
-    await fbReq('snapshots/' + day, 'PUT', { savedAt: Date.now(), count: invoices.length, invoices: invoices, catalog: CATALOG }, cfg);
+    await fbReq('snapshots/' + day, 'PUT', { savedAt: Date.now(), count: invoices.length, json: JSON.stringify({ invoices: invoices, catalog: CATALOG }) }, cfg);
     await setKV('fbSnapDay', day);
     const keys = Object.keys((await fbReq('snapshots', 'GET', undefined, cfg, 'shallow=true')) || {}).sort();
     for(const k of keys.slice(0, Math.max(0, keys.length - FB_KEEP))) await fbReq('snapshots/' + k, 'DELETE', undefined, cfg);
@@ -1730,10 +1825,12 @@
       rb.addEventListener('click', async ()=>{
         try{
           const snap = await fbReq('snapshots/' + k, 'GET', undefined, fbCfg);
-          const list = fbList(snap && snap.invoices);
+          let payload = null;
+          try{ payload = snap && snap.json ? JSON.parse(snap.json) : null; }catch(e){}
+          const list = payload ? (payload.invoices || []) : fbList(snap && snap.invoices);
           if(!list.length){ showToast('That copy is empty.', 'error'); return; }
           askConfirm('Restore the copy from ' + k + '?', 'This replaces all ' + invoices.length + ' current invoice(s) with the ' + list.length + ' invoice(s) from that day.', async ()=>{
-            await restoreWithSafety({ invoices: list, catalog: fbList(snap.catalog) });
+            await restoreWithSafety({ invoices: list, catalog: payload ? payload.catalog : fbList(snap.catalog) });
             showToast('Restored the copy from ' + k + '.', 'success');
           });
         }catch(e){ showToast('Could not load that copy.', 'error'); }
@@ -1751,6 +1848,14 @@
     await fbSync(true);
   });
 
+  $('copyLinkBtn').addEventListener('click', async ()=>{
+    const cfg = cfgFromInputs();
+    if(!fbBase(cfg)){ setCloudStatus('Enter your Firebase database URL first.', 'error'); return; }
+    const link = location.href.split('#')[0] + '#fb=' + encodeURIComponent(btoa(JSON.stringify(cfg)));
+    try{ await navigator.clipboard.writeText(link); showToast('Link copied. Open it once on your other device (send it to yourself on WhatsApp). Keep it private.', 'success'); }
+    catch(e){ setCloudStatus('Could not copy automatically.', 'error'); }
+  });
+
   $('cloudRestoreBtn').addEventListener('click', async ()=>{
     const cfg = cfgFromInputs();
     if(!fbBase(cfg)){ setCloudStatus('Enter your Firebase database URL first.', 'error'); return; }
@@ -1758,9 +1863,11 @@
     fbCfg = cfg;
     setCloudStatus('Fetching…');
     try{
-      const list = fbList(await fbReq('invoices', 'GET', undefined, cfg));
+      let list = Object.values((await fbReq('items', 'GET', undefined, cfg)) || {});
+      if(!list.length) list = fbList(await fbReq('invoices', 'GET', undefined, cfg));
       if(!list.length){ setCloudStatus('No backup was found at that database URL.', 'error'); return; }
-      const cat = fbList(await fbReq('catalog', 'GET', undefined, cfg));
+      let cat = [];
+      try{ const cd = await fbReq('catalogDoc', 'GET', undefined, cfg); if(cd && cd.json) cat = JSON.parse(cd.json); }catch(e){}
       setCloudStatus('');
       askConfirm('Restore from cloud?', 'This will replace all '+invoices.length+' current invoice(s) with '+list.length+' invoice(s) from the cloud.', async ()=>{
         await restoreWithSafety({ invoices: list, catalog: cat });
@@ -2271,6 +2378,7 @@
     if(pvLogo) pvLogo.src = LOGO_URI;
     await loadCatalog();
     await loadInvoices();
+    indexInvoices();
     renderStats();
     $('invoiceDate').value = todayISO();
     $('invoiceNumber').value = suggestInvoiceNumber();
@@ -2280,8 +2388,10 @@
     applyResponsiveVisibility();
     setTab('create');
     dailySnapshot().catch(()=>{});
+    await importSetupLink();
     fbCfg = await loadFirebaseConfig();
     if(fbBase(fbCfg)) fbSync(false);
+    fbStartPolling();
   }
   init();
 })();
